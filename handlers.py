@@ -42,10 +42,6 @@ user_order_data = {}
 active_numbers_cache = {}
 verification_cache = {}
 gift_links_store = {}
-forced_channel_config = {
-    "chat_id": FORCED_CHANNEL_USERNAME,
-    "url": FORCED_CHANNEL_URL
-}
 
 EXCHANGE_RATE = 550.0
 JAIB_ACCOUNT = "772074924"
@@ -118,21 +114,127 @@ def parse_channel_link_or_id(raw_value: str):
     return None, None
 
 
-def get_forced_channel_target():
-    chat_id = forced_channel_config.get("chat_id") or FORCED_CHANNEL_USERNAME
-    url = forced_channel_config.get("url") or FORCED_CHANNEL_URL
-    if not url and isinstance(chat_id, str) and chat_id.startswith("@"):
-        url = f"https://t.me/{chat_id.lstrip('@')}"
-    return chat_id, url
+def _arabic_ordinal(index: int) -> str:
+    ordinals = {
+        1: "الأولى",
+        2: "الثانية",
+        3: "الثالثة",
+        4: "الرابعة",
+        5: "الخامسة",
+        6: "السادسة",
+        7: "السابعة",
+        8: "الثامنة",
+        9: "التاسعة",
+        10: "العاشرة",
+    }
+    return ordinals.get(index, f"رقم {index}")
 
 
-def build_forced_sub_prompt():
-    _, ch_url = get_forced_channel_target()
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("الاشتراك في قناة البوت", url=ch_url)],
-        [InlineKeyboardButton("التحقق من الأشتراك", callback_data="check_subscription")]
-    ])
-    return "مرحبا لإستخدامك البوت يجب الإشتراك في هذه القناة اولا", keyboard
+def _build_initial_forced_channels():
+    channels = []
+    seen = set()
+
+    official_raw = FORCED_CHANNEL_USERNAME or CHANNEL_USERNAME or FORCED_CHANNEL_URL
+    if official_raw:
+        p_chat, p_url = parse_channel_link_or_id(official_raw)
+        c_id = p_chat or official_raw
+        c_url = p_url or FORCED_CHANNEL_URL or (f"https://t.me/{str(c_id).lstrip('@')}" if isinstance(c_id, str) and c_id.startswith("@") else "https://t.me/")
+        key = (str(c_id).lower(), str(c_url).lower())
+        seen.add(key)
+        channels.append({
+            "chat_id": c_id,
+            "url": c_url,
+            "is_official": True
+        })
+
+    if FORCED_CHANNEL_URL:
+        p_chat2, p_url2 = parse_channel_link_or_id(FORCED_CHANNEL_URL)
+        c_id2 = p_chat2 or FORCED_CHANNEL_URL
+        c_url2 = p_url2 or FORCED_CHANNEL_URL
+        key2 = (str(c_id2).lower(), str(c_url2).lower())
+        if key2 not in seen:
+            seen.add(key2)
+            channels.append({
+                "chat_id": c_id2,
+                "url": c_url2,
+                "is_official": True
+            })
+
+    return channels
+
+
+forced_channels_list = _build_initial_forced_channels()
+forced_channel_config = {
+    "chat_id": forced_channels_list[0]["chat_id"] if forced_channels_list else FORCED_CHANNEL_USERNAME,
+    "url": forced_channels_list[0]["url"] if forced_channels_list else FORCED_CHANNEL_URL
+}
+
+
+def get_forced_channels():
+    return forced_channels_list
+
+
+async def get_unsubscribed_channels(user_id: int, context: ContextTypes.DEFAULT_TYPE):
+    if is_owner(user_id) or int(user_id) == int(ADMIN_ID):
+        return []
+
+    channels = get_forced_channels()
+    if not channels:
+        return []
+
+    missing = []
+    for idx, ch in enumerate(channels, 1):
+        target_chat = ch.get("chat_id")
+        if not target_chat:
+            continue
+        if isinstance(target_chat, str) and ("/+" in target_chat or "joinchat/" in target_chat):
+            continue
+        try:
+            member = await context.bot.get_chat_member(chat_id=target_chat, user_id=user_id)
+            if member.status not in ['member', 'administrator', 'creator']:
+                missing.append((idx, ch))
+        except Exception as e:
+            print(f"Subscription check error for {target_chat}: {e}")
+            missing.append((idx, ch))
+
+    return missing
+
+
+def build_forced_sub_prompt(first_name: str = "عزيزي", unsubscribed_items=None):
+    safe_name = first_name or "عزيزي"
+    all_channels = get_forced_channels()
+
+    if not all_channels:
+        return (
+            f"مرحباً بك عزيزي {safe_name} ✨💖\n"
+            "لكي تستطيع استخدام البوت يجب عليك أولاً الاشتراك بقنوات البوت 🌸",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ التحقق من الاشتراك", callback_data="check_subscription")]
+            ])
+        )
+
+    items_to_show = unsubscribed_items if unsubscribed_items is not None else list(enumerate(all_channels, 1))
+    if not items_to_show:
+        items_to_show = list(enumerate(all_channels, 1))
+
+    header_msg = (
+        f"مرحباً بك عزيزي {safe_name} ✨💖\n"
+        "لكي تستطيع استخدام البوت يجب عليك أولاً الاشتراك بقنوات البوت 🌸👇"
+    )
+
+    buttons = []
+    for idx, ch in items_to_show:
+        ord_label = _arabic_ordinal(idx)
+        ch_url = ch.get("url") or "https://t.me/"
+        buttons.append([InlineKeyboardButton(f"📢 القناة {ord_label}", url=ch_url)])
+
+    buttons.append([InlineKeyboardButton("✅ التحقق من الاشتراك", callback_data="check_subscription")])
+    return header_msg, InlineKeyboardMarkup(buttons)
+
+
+async def check_user_subscription(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    missing = await get_unsubscribed_channels(user_id, context)
+    return len(missing) == 0
 
 
 def _fetch_all_supabase_rows(table_name: str, select_cols: str = "*", page_size: int = 1000):
@@ -213,24 +315,6 @@ def get_accurate_bot_stats():
             stats["new_24h"] = new_24h
 
     return stats
-
-
-async def check_user_subscription(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    if is_owner(user_id) or int(user_id) == int(ADMIN_ID):
-        return True
-    target_chat, _ = get_forced_channel_target()
-    if not target_chat:
-        return True
-    if isinstance(target_chat, str) and "/+" in target_chat or (isinstance(target_chat, str) and "joinchat/" in target_chat):
-        return True
-    try:
-        member = await context.bot.get_chat_member(chat_id=target_chat, user_id=user_id)
-        if member.status in ['member', 'administrator', 'creator']:
-            return True
-        return False
-    except Exception as e:
-        print(f"Subscription check error: {e}")
-        return False
 
 
 async def process_successful_join_reward(user, context, u_data):
@@ -913,8 +997,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if arg_param and str(arg_param).startswith("gift_"):
         context.user_data["pending_gift_code"] = str(arg_param)[5:]
 
-    if not await check_user_subscription(user.id, context):
-        sub_text, sub_kb = build_forced_sub_prompt()
+    missing_channels = await get_unsubscribed_channels(user.id, context)
+    if missing_channels:
+        sub_text, sub_kb = build_forced_sub_prompt(user.first_name, missing_channels)
         await update.message.reply_text(sub_text, reply_markup=sub_kb)
         return
 
@@ -974,7 +1059,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     if data == 'check_subscription':
-        if await check_user_subscription(user_id, context):
+        missing_channels = await get_unsubscribed_channels(user_id, context)
+        if not missing_channels:
             v_status = verification_cache.get(user_id, "not_started")
             if v_status != "passed":
                 verification_cache[user_id] = "waiting_math"
@@ -994,6 +1080,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_message(chat_id=user_id, text=math_text, parse_mode='Markdown')
             else:
                 u_data = db_get_user(user_id)
+                await process_successful_join_reward(query.from_user, context, u_data)
                 welcome_text = (
                     f"💎 **مرحباً بك عزيزي {query.from_user.first_name} في بوت ﴿ ديجيتال هب | Digital Hub ﴾** 🚀\n"
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -1006,11 +1093,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
         else:
-            await query.answer("❌ لم يتم التحقق من اشتراكك في القناة بعد، يرجى الاشتراك أولاً ثم المحاولة.", show_alert=True)
+            sub_text, sub_kb = build_forced_sub_prompt(query.from_user.first_name, missing_channels)
+            try:
+                await query.edit_message_text(sub_text, reply_markup=sub_kb)
+            except Exception:
+                pass
+            await query.answer("❌ لم يتم التحقق من اشتراكك في جميع القنوات المطلوبة بعد!", show_alert=True)
         return
 
-    if not await check_user_subscription(user_id, context):
-        sub_text, sub_kb = build_forced_sub_prompt()
+    missing_channels = await get_unsubscribed_channels(user_id, context)
+    if missing_channels:
+        sub_text, sub_kb = build_forced_sub_prompt(query.from_user.first_name, missing_channels)
         try:
             await query.edit_message_text(sub_text, reply_markup=sub_kb)
         except Exception:
@@ -2219,7 +2312,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_owner(user_id) or int(user_id) == int(ADMIN_ID) or is_admin_or_sub(user_id, ADMIN_ID):
             try:
                 stats = get_accurate_bot_stats()
-                cur_ch, cur_url = get_forced_channel_target()
+                channels_now = get_forced_channels()
+                if channels_now:
+                    ch_summary = "\n".join(
+                        f"   • القناة {_arabic_ordinal(i)}: `{c.get('chat_id')}` {'(رسمية)' if c.get('is_official') else ''}"
+                        for i, c in enumerate(channels_now, 1)
+                    )
+                else:
+                    ch_summary = "   • لا توجد قنوات مضافة"
 
                 panel_text = (
                     "⚙️ **• لوحة التحكم الإدارية الاحترافية •** ⚙️\n"
@@ -2228,7 +2328,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🆕 **المستخدمين الجدد (آخر 24 ساعة):** `{stats.get('new_24h', 0):,} مشترك جديد` 📈\n"
                     f"💰 **إجمالي أرصدة المحافظ:** `${stats.get('total_balances', 0.0):.2f}`\n"
                     f"🔗 **إجمالي الإحالات الكلية:** `{stats.get('total_referrals', 0):,} دعوة`\n"
-                    f"📢 **قناة الاشتراك الإجباري الحالية:** `{cur_ch}` (`{cur_url or 'غير محدد'}`)\n\n"
+                    f"📢 **قنوات الاشتراك الإجباري الحالية:**\n{ch_summary}\n\n"
                     "👇 **اختر الإجراء المطلـوب من الأزرار أدناه:**"
                 )
 
@@ -2260,9 +2360,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("⛔ هذه الصلاحية للإدارة فقط.", show_alert=True)
             return
         admin_state[user_id] = {'action': 'waiting_for_forced_channel_link'}
+        next_ord = _arabic_ordinal(len(get_forced_channels()) + 1)
         try:
             await query.edit_message_text(
-                "📢 **إضافة قناة للاشتراك الإجباري:**\n\n"
+                f"📢 **إضافة قناة جديدة للاشتراك الإجباري (ستُضاف كـ: القناة {next_ord}):**\n\n"
                 "أرسل الآن **رابط القناة** (مثال: `https://t.me/channel_name` أو `@channel_name`):\n"
                 "⚠️ *تأكد أن البوت مشرف في القناة لكي يعمل زر التحقق من الاشتراك بدقة.*",
                 parse_mode='Markdown',
@@ -2585,10 +2686,12 @@ async def handle_contact_message(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    user = update.effective_user
+    user_id = user.id
 
-    if not await check_user_subscription(user_id, context):
-        sub_text, sub_kb = build_forced_sub_prompt()
+    missing_channels = await get_unsubscribed_channels(user_id, context)
+    if missing_channels:
+        sub_text, sub_kb = build_forced_sub_prompt(user.first_name, missing_channels)
         await update.message.reply_text(sub_text, reply_markup=sub_kb)
         return
 
@@ -2607,12 +2710,28 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
                 return
             admin_state.pop(user_id, None)
-            forced_channel_config["chat_id"] = parsed_chat
-            forced_channel_config["url"] = parsed_url
+
+            exists = any(
+                str(c.get("chat_id")).lower() == str(parsed_chat).lower() or
+                str(c.get("url")).lower() == str(parsed_url).lower()
+                for c in forced_channels_list
+            )
+            if not exists:
+                forced_channels_list.append({
+                    "chat_id": parsed_chat,
+                    "url": parsed_url,
+                    "is_official": False
+                })
+                if len(forced_channels_list) == 1:
+                    forced_channel_config["chat_id"] = parsed_chat
+                    forced_channel_config["url"] = parsed_url
+
+            ch_num = len(forced_channels_list)
             await update.message.reply_text(
-                f"✅ **تم حفظ قناة الاشتراك الإجباري بنجاح!**\n\n"
+                f"✅ **تمت إضافة القناة {_arabic_ordinal(ch_num)} للاشتراك الإجباري بنجاح!**\n\n"
                 f"📢 **القناة:** `{parsed_chat}`\n"
-                f"🔗 **الرابط:** `{parsed_url}`",
+                f"🔗 **الرابط:** `{parsed_url}`\n"
+                f"📊 **إجمالي قنوات الاشتراك:** `{ch_num}`",
                 parse_mode='Markdown',
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 العودة للوحة التحكم", callback_data='admin_panel')]])
             )
@@ -2942,13 +3061,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         correct_ans = verification_cache.get(f"{user_id}_ans")
         if text_content.isdigit() and int(text_content) == correct_ans:
             verification_cache[user_id] = "passed"
-            u_data = db_get_user(user.id)
-            await process_successful_join_reward(update.effective_user, context, u_data)
+            verification_cache.pop(f"{user_id}_ans", None)
+            u_data = db_get_user(user_id)
+            await process_successful_join_reward(user, context, u_data)
             pending_gift = context.user_data.pop("pending_gift_code", None)
             if pending_gift:
                 await _handle_gift_link_claim(update, context, pending_gift)
                 return
-            await _send_main_welcome_or_arg(update, context, update.effective_user)
+            await _send_main_welcome_or_arg(update, context, user)
         else:
             await update.message.reply_text("❌ الإجابة خاطئة! حاول مجدداً، كم ناتج الجمع في المسألة الرياضية السابقة؟")
         return
