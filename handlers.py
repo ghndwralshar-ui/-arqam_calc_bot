@@ -6,17 +6,17 @@ import httpx
 import cloudscraper
 import string
 from datetime import datetime, timedelta, timezone
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, LabeledPrice
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import ContextTypes
 
 from config import (
-    BOT_TOKEN, ADMIN_ID, SUPPORT_USERNAME, FORCED_CHANNEL_USERNAME, 
-    FORCED_CHANNEL_URL, LOG_CHANNEL_ID, HMCARD_API_URL, HMCARD_API_KEY, 
+    BOT_TOKEN, ADMIN_ID, SUPPORT_USERNAME, FORCED_CHANNEL_USERNAME,
+    FORCED_CHANNEL_URL, LOG_CHANNEL_ID, HMCARD_API_URL, HMCARD_API_KEY,
     HEADERS, COUNTRY_INFO, OCR_SPACE_API_KEY
 )
 
 from database import (
-    db_get_user, db_update_balance, db_get_advanced_stats, 
+    db_get_user, db_update_balance, db_get_advanced_stats,
     db_get_all_users, is_admin_or_sub, get_all_sub_admins,
     db_check_and_save_transaction, supabase, db_set_referrer, db_claim_referral_reward, db_increment_referral_count
 )
@@ -41,6 +41,11 @@ user_selected_service = {}
 user_order_data = {}
 active_numbers_cache = {}
 verification_cache = {}
+gift_links_store = {}
+forced_channel_config = {
+    "chat_id": FORCED_CHANNEL_USERNAME,
+    "url": FORCED_CHANNEL_URL
+}
 
 EXCHANGE_RATE = 550.0
 JAIB_ACCOUNT = "772074924"
@@ -53,22 +58,18 @@ OWNER_ID = 6472852297
 PROXY_URL = None
 CHANNEL_USERNAME = "@DigitalHubOrders"
 
-# تعريف خدمات يمن موبايل (الرصيد المفتوح، الأرصدة الثابتة، المزايا، والباقات) من الصور
+# تعريف خدمات يمن موبايل (الرصيد المفتوح، الأرصدة الثابتة، المزايا، والباقات)
 YEMEN_MOBILE_SERVICES = {
-    # رصيد مفتوح (يتطلب رقم هاتف + كمية بالريال)
     889: {"name": "يمن موبايل | رصيد مفتوح", "rate_per_1k": 1.87, "fixed_price": None, "mode": "open_balance", "min_qty": 100, "max_qty": 9999999},
-    # رصيد أساسي ثابت (يتطلب رقم هاتف فقط، والكمية المرسلة للموقع = 1)
     816: {"name": "يمن موبايل | رصيد أساسي | رصيد 500 ريال", "rate_per_1k": None, "fixed_price": 1.13, "mode": "package", "qty": 1},
     817: {"name": "يمن موبايل | رصيد أساسي | رصيد 1,000 ريال", "rate_per_1k": None, "fixed_price": 2.27, "mode": "package", "qty": 1},
     818: {"name": "يمن موبايل | رصيد أساسي | رصيد 2,000 ريال", "rate_per_1k": None, "fixed_price": 4.53, "mode": "package", "qty": 1},
     819: {"name": "يمن موبايل | رصيد أساسي | رصيد 3,000 ريال", "rate_per_1k": None, "fixed_price": 6.80, "mode": "package", "qty": 1},
     820: {"name": "يمن موبايل | رصيد أساسي | رصيد 5,000 ريال", "rate_per_1k": None, "fixed_price": 11.34, "mode": "package", "qty": 1},
     821: {"name": "يمن موبايل | رصيد أساسي | رصيد 10,000 ريال", "rate_per_1k": None, "fixed_price": 22.68, "mode": "package", "qty": 1},
-    # باقات المزايا
     822: {"name": "يمن موبايل | باقة | مزايا أسبوعية 479ر", "rate_per_1k": None, "fixed_price": 0.897, "mode": "package", "qty": 1},
     823: {"name": "يمن موبايل | باقة | مزايا شهرية دفع مسبق 1196ر", "rate_per_1k": None, "fixed_price": 2.24, "mode": "package", "qty": 1},
     824: {"name": "يمن موبايل | باقة | مزايا ماكس شهرية 2000ر", "rate_per_1k": None, "fixed_price": 3.75, "mode": "package", "qty": 1},
-    # باقات الإنترنت والميجابايت
     825: {"name": "دفع MB يمن موبايل | باقة | 150", "rate_per_1k": None, "fixed_price": 0.897, "mode": "package", "qty": 1},
     826: {"name": "دفع MB يمن موبايل | باقة | 300 مسبق 900ر", "rate_per_1k": None, "fixed_price": 1.69, "mode": "package", "qty": 1},
     827: {"name": "دفع MB يمن موبايل | باقة | 450 مسبق 1300ر", "rate_per_1k": None, "fixed_price": 2.43, "mode": "package", "qty": 1},
@@ -89,6 +90,49 @@ def is_owner(user_id: int) -> bool:
         return int(user_id) == int(OWNER_ID) or int(user_id) == int(ADMIN_ID) or int(user_id) == 6472852297
     except Exception:
         return int(user_id) == 6472852297
+
+
+def parse_channel_link_or_id(raw_value: str):
+    val = (raw_value or "").strip()
+    if not val:
+        return None, None
+
+    if re.fullmatch(r"-?\d+", val):
+        chat_id = int(val)
+        return chat_id, f"https://t.me/c/{str(abs(chat_id))[3:]}" if str(abs(chat_id)).startswith("100") else FORCED_CHANNEL_URL
+
+    invite_match = re.search(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(\+[\w-]+|joinchat/[\w-]+)", val, re.IGNORECASE)
+    if invite_match:
+        slug = invite_match.group(1)
+        return val if val.startswith("http") else f"https://t.me/{slug}", f"https://t.me/{slug}"
+
+    pub_match = re.search(r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)", val, re.IGNORECASE)
+    if pub_match:
+        username = pub_match.group(1)
+        return f"@{username}", f"https://t.me/{username}"
+
+    clean_user = val.lstrip("@").strip()
+    if re.fullmatch(r"[A-Za-z0-9_]{4,}", clean_user):
+        return f"@{clean_user}", f"https://t.me/{clean_user}"
+
+    return None, None
+
+
+def get_forced_channel_target():
+    chat_id = forced_channel_config.get("chat_id") or FORCED_CHANNEL_USERNAME
+    url = forced_channel_config.get("url") or FORCED_CHANNEL_URL
+    if not url and isinstance(chat_id, str) and chat_id.startswith("@"):
+        url = f"https://t.me/{chat_id.lstrip('@')}"
+    return chat_id, url
+
+
+def build_forced_sub_prompt():
+    _, ch_url = get_forced_channel_target()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("الاشتراك في قناة البوت", url=ch_url)],
+        [InlineKeyboardButton("التحقق من الأشتراك", callback_data="check_subscription")]
+    ])
+    return "مرحبا لإستخدامك البوت يجب الإشتراك في هذه القناة اولا", keyboard
 
 
 def _fetch_all_supabase_rows(table_name: str, select_cols: str = "*", page_size: int = 1000):
@@ -171,37 +215,22 @@ def get_accurate_bot_stats():
     return stats
 
 
-FORCED_SUB_MESSAGE = (
-    "💎 **﴿ ديجيتال هب | Digital Hub ﴾** 💎\n"
-    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "عذراً عزيزي العميل، لتفعيل حسابك والبدء في استخدام كافة خدمات البوت (الأرقام الافتراضية، والرشق، وشحن الألعاب)، يجب عليك أولاً الاشتراك في قناة البوت الرسمية.\n\n"
-    "👇 **اشترك الآن عبر الأزرار أدناه، ثم اضغط على زر التحقق للمتابعة:**"
-)
-
-
-def get_subadmin_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔍 استعلام عن مستخدم بالآيدي", callback_data='subadmin_user_lookup')],
-        [InlineKeyboardButton("👥 عرض وإدارة المشرفين", callback_data='subadmin_manage_admins_list')],
-        [InlineKeyboardButton("💬 الرد على مستخدم عبر الآيدي", callback_data='admin_reply_user')],
-        [InlineKeyboardButton("🎁 إرسال هدية لشخص عبر الآيدي", callback_data='admin_send_gift_user')],
-        [InlineKeyboardButton("➕ إضافة رصيد", callback_data='admin_add_balance'), InlineKeyboardButton("➖ خصم رصيد", callback_data='admin_deduct_balance')],
-        [InlineKeyboardButton("📢 نشر رسالة لقناة البوت", callback_data='owner_publish_to_channel')],
-        [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data='main_menu')]
-    ])
-
-
 async def check_user_subscription(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if is_owner(user_id) or int(user_id) == int(ADMIN_ID):
         return True
+    target_chat, _ = get_forced_channel_target()
+    if not target_chat:
+        return True
+    if isinstance(target_chat, str) and "/+" in target_chat or (isinstance(target_chat, str) and "joinchat/" in target_chat):
+        return True
     try:
-        member = await context.bot.get_chat_member(chat_id=FORCED_CHANNEL_USERNAME, user_id=user_id)
+        member = await context.bot.get_chat_member(chat_id=target_chat, user_id=user_id)
         if member.status in ['member', 'administrator', 'creator']:
             return True
+        return False
     except Exception as e:
         print(f"Subscription check error: {e}")
-        return True
-    return False
+        return False
 
 
 async def process_successful_join_reward(user, context, u_data):
@@ -230,7 +259,7 @@ async def process_successful_join_reward(user, context, u_data):
         if referrer_id > 0 and referrer_id != user_id:
             db_update_balance(referrer_id, 0.10, mode="add")
             new_ref_count = db_increment_referral_count(referrer_id)
-            
+
             try:
                 ref_first_name = "صديقنا"
                 try:
@@ -256,6 +285,38 @@ async def process_successful_join_reward(user, context, u_data):
         print(f"process_successful_join_reward Error: {e}")
 
 
+async def _handle_gift_link_claim(update: Update, context: ContextTypes.DEFAULT_TYPE, gift_code: str):
+    user = update.effective_user
+    user_id = user.id
+    gift = gift_links_store.get(gift_code)
+
+    if not gift:
+        await update.message.reply_text("❌ **عذراً، رابط الهدية غير صحيح أو منتهي الصلاحية.**", parse_mode='Markdown')
+        return
+
+    if user_id in gift["claimed_by"]:
+        await update.message.reply_text("⚠️ **لقد قمت باستلام هذه الهدية مسبقاً بالفعل!**", parse_mode='Markdown')
+        return
+
+    if len(gift["claimed_by"]) >= gift["max_users"]:
+        await update.message.reply_text("❌ **عذراً، تم نفاد عدد المستفيدين المحدد لهذا الرابط.**", parse_mode='Markdown')
+        return
+
+    amount = float(gift["amount"])
+    gift["claimed_by"].add(user_id)
+    db_update_balance(user_id, amount, mode="add")
+    updated_user = db_get_user(user_id)
+    remaining = gift["max_users"] - len(gift["claimed_by"])
+
+    await update.message.reply_text(
+        f"🎁 **مبروك! تم إضافة هدية بقيمة `${amount:.2f}` إلى رصيدك بنجاح!** 🎉\n\n"
+        f"💳 **رصيدك الحالي:** `${float(updated_user.get('balance', 0.0)):.2f}`\n"
+        f"👥 **المتبقي من المستفيدين:** `{remaining}`",
+        parse_mode='Markdown',
+        reply_markup=get_main_keyboard(user_id, lambda uid: is_admin_or_sub(uid, ADMIN_ID) or is_owner(uid))
+    )
+
+
 def mask_link(link: str) -> str:
     if not link:
         return "لا يوجد رابط"
@@ -276,7 +337,7 @@ def _post_with_cloudscraper(url: str, payload: dict, headers: dict, proxy_url: s
 async def analyze_receipt_with_gemini(photo_bytes: bytearray) -> str:
     url = "https://api.ocr.space/parse/image"
     payload = {
-        'apikey': OCR_SPACE_API_KEY,  
+        'apikey': OCR_SPACE_API_KEY,
         'isOverlayRequired': False,
         'detectOrientation': True,
         'scale': True
@@ -364,7 +425,7 @@ async def fetch_hmcard_services_by_category(category_keyword: str = "يمن مو
                                 filtered.append(s)
                         if filtered:
                             return filtered
-                    return data[:30] 
+                    return data[:30]
         except Exception as e:
             print(f"Error in dynamic fetch fallback: {e}")
     return []
@@ -406,10 +467,10 @@ async def send_yemen_mobile_order_to_hmcard(service_id: int, phone: str, quantit
                             raw_text = res.text
                             clean_json = raw_text[raw_text.find('{'):raw_text.rfind('}')+1]
                             resp_json = json.loads(clean_json)
-                        
+
                         order_id = resp_json.get("order") or resp_json.get("order_id") or resp_json.get("id")
                         error_msg = str(resp_json.get("error") or resp_json.get("message") or "")
-                        
+
                         if order_id:
                             return True, str(order_id), "تم التنفيذ بنجاح"
                         elif error_msg:
@@ -429,10 +490,10 @@ async def send_yemen_mobile_order_to_hmcard(service_id: int, phone: str, quantit
                         raw_resp = response.content.decode('utf-8', errors='ignore')
                         clean_json = raw_resp[raw_resp.find('{'):raw_resp.rfind('}')+1]
                         resp_json = json.loads(clean_json)
-                    
+
                     order_id = resp_json.get("order") or resp_json.get("order_id") or resp_json.get("id")
                     error_msg = str(resp_json.get("error") or resp_json.get("message") or "")
-                    
+
                     if order_id:
                         return True, str(order_id), "تم التنفيذ بنجاح"
                     elif error_msg:
@@ -473,11 +534,11 @@ async def send_order_to_hmcard(service_id: int, link: str, quantity: int):
     }
 
     strategies = [
-        lambda q: q,                      
-        lambda q: max(q, 100),            
-        lambda q: max(q + 50, 100),       
-        lambda q: base_quantity * 2,      
-        lambda q: 500                     
+        lambda q: q,
+        lambda q: max(q, 100),
+        lambda q: max(q + 50, 100),
+        lambda q: base_quantity * 2,
+        lambda q: 500
     ]
 
     for strat_idx, strat in enumerate(strategies):
@@ -498,10 +559,10 @@ async def send_order_to_hmcard(service_id: int, link: str, quantity: int):
                 try:
                     clean_json = raw_resp[raw_resp.find('{'):raw_resp.rfind('}')+1]
                     resp_json = json.loads(clean_json)
-                    
+
                     order_id = resp_json.get("order") or resp_json.get("order_id") or resp_json.get("id")
                     error_msg = str(resp_json.get("error") or resp_json.get("message") or "")
-                    
+
                     if order_id:
                         return True, str(order_id), "تم التنفيذ بنجاح"
                     elif error_msg:
@@ -549,7 +610,7 @@ async def get_available_countries_for_service(service: str):
                                         if base_price < max_limit_price:
                                             has_stock = True
                                             success_val = float(rate) if rate is not None else 0.0
-                                            
+
                                             if success_val > max_success_rate or (success_val == max_success_rate and base_price < min_price):
                                                 max_success_rate = success_val
                                                 min_price = base_price
@@ -576,7 +637,7 @@ async def show_available_countries_menu(update: Update, context: ContextTypes.DE
     query = update.callback_query
     await query.answer("⏳ جاري فحص الدول المتوفرة وأفضل المشغلين بنجاح...", show_alert=False)
     available_countries = await get_available_countries_for_service(service_code)
-    
+
     if not available_countries:
         out_of_stock_msg = (
             "📢 **عذراً عزيزي العميل!**\n"
@@ -606,7 +667,7 @@ async def show_available_countries_menu(update: Update, context: ContextTypes.DE
 
     buttons.append([InlineKeyboardButton("🔙 عـودة للخدمات", callback_data='buy_virtual_number')])
     u_data = db_get_user(query.from_user.id)
-    
+
     try:
         await query.edit_message_text(
             f"🔹 **• الدول المتوفرة بأعلى نسب نجاح لأرقام ({service_title}) •**\n"
@@ -622,13 +683,13 @@ async def show_available_countries_menu(update: Update, context: ContextTypes.DE
 async def send_log_to_channel(context: ContextTypes.DEFAULT_TYPE, log_text: str, service_param: str):
     bot_username = context.bot.username
     start_url = f"https://t.me/{bot_username}?start={service_param}"
-    
+
     reply_markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🤖 الدخول للبوت 🚀", url=start_url)
         ]
     ])
-    
+
     try:
         await context.bot.send_message(
             chat_id=LOG_CHANNEL_ID,
@@ -665,7 +726,7 @@ async def check_sms_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     parts = query.data.split('_')
     order_id = parts[2]
-    
+
     url = f"https://5sim.net/v1/user/check/{order_id}"
     async with httpx.AsyncClient(headers=HEADERS, timeout=10.0) as client:
         try:
@@ -676,10 +737,10 @@ async def check_sms_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if sms_list:
                     sms_code = sms_list[0].get('code', 'لا يوجد كود')
                     full_text = sms_list[0].get('text', '')
-                    
+
                     cached = active_numbers_cache.get(order_id, {})
                     already_logged = cached.get('has_sms', False)
-                    
+
                     if not cached.get('balance_deducted', False) and cached.get('price', 0) > 0:
                         u_id = cached.get('user_id', query.from_user.id)
                         p_val = cached.get('price', 0.0)
@@ -688,7 +749,7 @@ async def check_sms_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
                     active_numbers_cache[order_id]['has_sms'] = True
                     active_numbers_cache[order_id]['code'] = sms_code
-                    
+
                     current_text = query.message.text
                     if "🔑 **الكود الواصل:**" not in current_text:
                         updated_text = current_text + f"\n\n🔑 **الكود الواصل:** `{sms_code}`\n💬 **النص الكامل:** `{full_text}`"
@@ -701,14 +762,14 @@ async def check_sms_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             pass
                     else:
                         await query.answer(f"✅ الكود وصل بالفعل: {sms_code}", show_alert=True)
-                        
+
                     if not already_logged:
                         sec_ar = cached.get('sec_name_ar', 'رقم افتراضي')
                         c_ar = cached.get('country_name', 'دولة')
                         phone_num = cached.get('phone', 'رقم')
                         price_num = cached.get('price', 0.0)
                         u_id = cached.get('user_id', query.from_user.id)
-                        
+
                         log_msg = (
                             "📱 **تمت اكتمال خدمة تفعيل رقم افتراضي!** ✅\n"
                             "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -732,7 +793,7 @@ async def check_sms_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def watch_order_sms_auto(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, order_id: str, phone: str, price: float, service: str, user_id: int, bot_username: str, section_name: str, country_name: str, dial_code: str):
     url = f"https://5sim.net/v1/user/check/{order_id}"
-    
+
     async with httpx.AsyncClient(headers=HEADERS, timeout=10.0) as client:
         for _ in range(300):
             await asyncio.sleep(3)
@@ -744,17 +805,17 @@ async def watch_order_sms_auto(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
                     if sms_list:
                         sms_code = sms_list[0].get('code', 'لا يوجد كود')
                         full_text = sms_list[0].get('text', '')
-                        
+
                         cached = active_numbers_cache.get(order_id, {})
                         already_logged = cached.get('has_sms', False)
-                        
+
                         if not cached.get('balance_deducted', False) and price > 0:
                             db_update_balance(user_id, price, mode="deduct")
                             active_numbers_cache[order_id]['balance_deducted'] = True
 
                         active_numbers_cache[order_id]['has_sms'] = True
                         active_numbers_cache[order_id]['code'] = sms_code
-                        
+
                         success_msg = (
                             f"💎 **﴿ ديجيتال هب | Digital Hub ﴾** 💎\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -798,46 +859,11 @@ async def watch_order_sms_auto(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
                 continue
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
+async def _send_main_welcome_or_arg(update: Update, context: ContextTypes.DEFAULT_TYPE, user, arg_param=None):
     u_data = db_get_user(user.id)
-    
-    if u_data.get('is_banned', 0) == 1:
-        await update.message.reply_text("⛔ **عذراً، لقد تم حظرك من استخدام هذا البوت بواسطة الإدارة.**", parse_mode='Markdown')
-        return
-
-    args = context.args
-    arg_param = args[0] if args else None
-
-    if arg_param and arg_param.isdigit():
-        referrer_id = int(arg_param)
-        if referrer_id != user.id:
-            db_set_referrer(user.id, referrer_id)
-            u_data = db_get_user(user.id)
-
-    if not await check_user_subscription(user.id, context):
-        await update.message.reply_text(
-            FORCED_SUB_MESSAGE,
-            parse_mode='Markdown', reply_markup=get_forced_subscription_keyboard()
-        )
-        return
-
-    v_status = verification_cache.get(user.id, "not_started")
-    if v_status != "passed":
-        verification_cache[user.id] = "waiting_math"
-        n1 = random.randint(1, 9)
-        n2 = random.randint(1, 9)
-        correct_ans = n1 + n2
-        verification_cache[f"{user.id}_ans"] = correct_ans
-
-        await update.message.reply_text(
-            f"🛡️ **تحقق أمني ذكي لإثبات أنك بشري ولست روبوت (1/2):**\n\n"
-            f"قم بحل المسألة الرياضية التالية لإكمال الدخول:\n"
-            f"🔹 كم ناتج: ` {n1} + {n2} = ? `\n\n"
-            f"*(أرسل الرقم الناتج في رسالة الآن)*",
-            parse_mode='Markdown',
-            reply_markup=ReplyKeyboardRemove()
-        )
+    if arg_param and str(arg_param).startswith("gift_"):
+        gift_code = str(arg_param)[5:]
+        await _handle_gift_link_claim(update, context, gift_code)
         return
 
     welcome_text = (
@@ -865,6 +891,56 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🇾🇪 اختر خدمة يمن موبايل المطلوبة:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📱 دخول قسم يمن موبايل", callback_data='yemen_mobile_menu')]]))
     else:
         await update.message.reply_text(welcome_text, parse_mode='Markdown', reply_markup=get_main_keyboard(user.id, lambda uid: is_admin_or_sub(uid, ADMIN_ID) or is_owner(uid)))
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    u_data = db_get_user(user.id)
+
+    if u_data.get('is_banned', 0) == 1:
+        await update.message.reply_text("⛔ **عذراً، لقد تم حظرك من استخدام هذا البوت بواسطة الإدارة.**", parse_mode='Markdown')
+        return
+
+    args = context.args
+    arg_param = args[0] if args else None
+
+    if arg_param and arg_param.isdigit():
+        referrer_id = int(arg_param)
+        if referrer_id != user.id:
+            db_set_referrer(user.id, referrer_id)
+            u_data = db_get_user(user.id)
+
+    if arg_param and str(arg_param).startswith("gift_"):
+        context.user_data["pending_gift_code"] = str(arg_param)[5:]
+
+    if not await check_user_subscription(user.id, context):
+        sub_text, sub_kb = build_forced_sub_prompt()
+        await update.message.reply_text(sub_text, reply_markup=sub_kb)
+        return
+
+    v_status = verification_cache.get(user.id, "not_started")
+    if v_status != "passed":
+        verification_cache[user.id] = "waiting_math"
+        n1 = random.randint(1, 9)
+        n2 = random.randint(1, 9)
+        correct_ans = n1 + n2
+        verification_cache[f"{user.id}_ans"] = correct_ans
+
+        await update.message.reply_text(
+            f"🛡️ **تحقق أمني ذكي لإثبات أنك بشري ولست روبوت:**\n\n"
+            f"قم بحل مسألة الجمع التالية لإكمال الدخول:\n"
+            f"🔹 كم ناتج: ` {n1} + {n2} = ? `\n\n"
+            f"*(أرسل الرقم الناتج في رسالة الآن)*",
+            parse_mode='Markdown'
+        )
+        return
+
+    pending_gift = context.user_data.pop("pending_gift_code", None)
+    if pending_gift:
+        await _handle_gift_link_claim(update, context, pending_gift)
+        return
+
+    await _send_main_welcome_or_arg(update, context, user, arg_param)
 
 
 def prompt_user_for_link(message, service_info, context):
@@ -899,32 +975,44 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == 'check_subscription':
         if await check_user_subscription(user_id, context):
-            verification_cache[user_id] = "waiting_math"
-            n1 = random.randint(1, 9)
-            n2 = random.randint(1, 9)
-            correct_ans = n1 + n2
-            verification_cache[f"{user_id}_ans"] = correct_ans
-
-            math_text = (
-                f"🛡️ **تحقق أمني ذكي لإثبات أنك بشري ولست روبوت (1/2):**\n\n"
-                f"قم بحل المسألة الرياضية التالية لإكمال الدخول:\n"
-                f"🔹 كم ناتج: ` {n1} + {n2} = ? `\n\n"
-                f"*(أرسل الرقم الناتج في رسالة الآن)*"
-            )
-            try:
-                await query.edit_message_text(math_text, parse_mode='Markdown')
-            except Exception:
-                await context.bot.send_message(chat_id=user_id, text=math_text, parse_mode='Markdown')
+            v_status = verification_cache.get(user_id, "not_started")
+            if v_status != "passed":
+                verification_cache[user_id] = "waiting_math"
+                n1 = random.randint(1, 9)
+                n2 = random.randint(1, 9)
+                correct_ans = n1 + n2
+                verification_cache[f"{user_id}_ans"] = correct_ans
+                math_text = (
+                    f"🛡️ **تحقق أمني ذكي لإثبات أنك بشري ولست روبوت:**\n\n"
+                    f"قم بحل مسألة الجمع التالية لإكمال الدخول:\n"
+                    f"🔹 كم ناتج: ` {n1} + {n2} = ? `\n\n"
+                    f"*(أرسل الرقم الناتج في رسالة الآن)*"
+                )
+                try:
+                    await query.edit_message_text(math_text, parse_mode='Markdown')
+                except Exception:
+                    await context.bot.send_message(chat_id=user_id, text=math_text, parse_mode='Markdown')
+            else:
+                u_data = db_get_user(user_id)
+                welcome_text = (
+                    f"💎 **مرحباً بك عزيزي {query.from_user.first_name} في بوت ﴿ ديجيتال هب | Digital Hub ﴾** 🚀\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+                    f"👤 **الآيدي:** `{user_id}`\n"
+                    f"💙 **رصيدك الحالي:** `${u_data['balance']:.2f}`\n\n"
+                    "👇 **اختر ما يناسبك من القائمة أدناه:**"
+                )
+                try:
+                    await query.edit_message_text(welcome_text, parse_mode='Markdown', reply_markup=get_main_keyboard(user_id, lambda uid: is_admin_or_sub(uid, ADMIN_ID) or is_owner(uid)))
+                except Exception:
+                    pass
         else:
-            await query.answer("❌ عذراً، لم تقم بالاشتراك في القناة بعد! يرجى الاشتراك ثم إعادة المحاولة.", show_alert=True)
+            await query.answer("❌ لم يتم التحقق من اشتراكك في القناة بعد، يرجى الاشتراك أولاً ثم المحاولة.", show_alert=True)
         return
 
     if not await check_user_subscription(user_id, context):
+        sub_text, sub_kb = build_forced_sub_prompt()
         try:
-            await query.edit_message_text(
-                FORCED_SUB_MESSAGE,
-                parse_mode='Markdown', reply_markup=get_forced_subscription_keyboard()
-            )
+            await query.edit_message_text(sub_text, reply_markup=sub_kb)
         except Exception:
             pass
         return
@@ -959,7 +1047,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append([InlineKeyboardButton(btn_text, callback_data=f"ym_srv_{sid}")])
 
         buttons.append([InlineKeyboardButton("🔙 عودة للقائمة الرئيسية", callback_data='main_menu')])
-        
+
         yemen_menu_text = (
             "🇾🇪 📡 **قسم شحن رصيد وباقات يمن موبايل** 📡 🇾🇪\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -991,7 +1079,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 'rate': s_rate,
                 'mode': 'open_balance'
             }
-            
+
             preset_kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("500 ريال", callback_data="ym_preset_500"), InlineKeyboardButton("1,000 ريال", callback_data="ym_preset_1000")],
                 [InlineKeyboardButton("2,000 ريال", callback_data="ym_preset_2000"), InlineKeyboardButton("3,000 ريال", callback_data="ym_preset_3000")],
@@ -1040,7 +1128,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s_meta = get_yemen_service_meta(service_id)
         service_name = st.get('service_name') or s_meta.get('name', 'يمن موبايل | رصيد مفتوح')
         rate = float(st.get('rate') or s_meta.get('rate_per_1k', 1.87))
-        
+
         cost_usd = round((rate * amount_yer) / 1000.0, 4)
 
         admin_state[user_id] = {
@@ -1070,7 +1158,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         order_info = user_order_data.get(user_id)
         if not order_info:
             return
-        
+
         u_id = user_id
         u_data = db_get_user(u_id)
         current_bal = float(u_data.get('balance', 0.0))
@@ -1180,7 +1268,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         service, country_code, country_price_str = parts[2], parts[3], parts[4]
         country_price = float(country_price_str)
         operator_name = parts[5] if len(parts) > 5 else "any"
-        
+
         u_data = db_get_user(user_id)
         current_balance = float(u_data.get('balance', 0.0))
         if current_balance <= 0 or current_balance < country_price:
@@ -1233,10 +1321,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         return
 
                     active_numbers_cache[str(order_id)] = {
-                        'has_sms': False, 
+                        'has_sms': False,
                         'balance_deducted': False,
-                        'service': service, 
-                        'country_code': country_code, 
+                        'service': service,
+                        'country_code': country_code,
                         'price': country_price,
                         'user_id': user_id,
                         'phone': phone,
@@ -1257,7 +1345,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         f"⏳ **جاري رصد واستقبال الكود تلقائياً...**\n"
                         f"💡 *قم بوضع الرقم في التطبيق واطلب الكود فوراً!* 🚀"
                     )
-                    
+
                     sent_msg = await query.edit_message_text(
                         success_msg,
                         parse_mode='Markdown',
@@ -1267,7 +1355,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             [InlineKeyboardButton("❌ إلغاء الرقم", callback_data=f"cnl_paid_{order_id}_{country_price}")]
                         ])
                     )
-                    
+
                     asyncio.create_task(watch_order_sms_auto(context, query.message.chat_id, sent_msg.message_id, str(order_id), phone, country_price, service, user_id, context.bot.username, sec_name_ar, c_name_ar, c_dial))
                 else:
                     try:
@@ -1288,7 +1376,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split('_')
         old_order_id, service, country_code, price_str = parts[2], parts[3], parts[4], float(parts[5])
         operator_name = parts[6] if len(parts) > 6 else "any"
-        
+
         order_status_info = active_numbers_cache.get(old_order_id, {})
         if order_status_info.get('has_sms', False):
             return
@@ -1301,23 +1389,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if res.status_code == 200:
                     res_data = res.json()
                     new_phone, new_order_id = res_data.get('phone'), res_data.get('id')
-                    
+
                     if not new_phone or not new_order_id:
                         try:
                             await query.edit_message_text("❌ عذراً، نفدت أرقام هذه الدولة مؤقتاً أثناء التغيير.", parse_mode='Markdown', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 الرئيسية", callback_data='main_menu')]]))
                         except Exception:
                             pass
                         return
-                    
+
                     section_names_ar = {'whatsapp': 'واتساب', 'telegram': 'تليجرام', 'instagram': 'انستغرام', 'facebook': 'فيسبوك'}
                     sec_name_ar = section_names_ar.get(service, service.upper())
                     c_info = COUNTRY_INFO.get(country_code, {"name_ar": country_code, "dial": "+?"})
 
                     active_numbers_cache[str(new_order_id)] = {
-                        'has_sms': False, 
+                        'has_sms': False,
                         'balance_deducted': False,
-                        'service': service, 
-                        'country_code': country_code, 
+                        'service': service,
+                        'country_code': country_code,
                         'price': price_str,
                         'user_id': user_id,
                         'phone': new_phone,
@@ -1362,7 +1450,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith('cnl_'):
         parts = data.split('_')
         cancel_type, order_id, price = parts[1], parts[2], float(parts[3])
-        
+
         order_status_info = active_numbers_cache.get(order_id, {})
         if order_status_info.get('has_sms', False):
             return
@@ -1910,13 +1998,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "confirm_final_order":
         order = user_order_data.get(user_id)
         service = user_selected_service.get(user_id)
-        
+
         if not order or not service:
             return
 
         qty = order.get('count', 1)
         min_limit = service.get('min', 10)
-        
+
         if qty < min_limit and service.get('fixed_price') is None:
             qty = min_limit
             order['count'] = qty
@@ -1956,7 +2044,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             except Exception:
                 pass
-            
+
             service_name = service.get('name', 'خدمة رقمية')
             cb_param = service.get('callback_data', 'main_rashq')
             log_msg = (
@@ -2131,18 +2219,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_owner(user_id) or int(user_id) == int(ADMIN_ID) or is_admin_or_sub(user_id, ADMIN_ID):
             try:
                 stats = get_accurate_bot_stats()
-                
+                cur_ch, cur_url = get_forced_channel_target()
+
                 panel_text = (
                     "⚙️ **• لوحة التحكم الإدارية الاحترافية •** ⚙️\n"
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                     f"👥 **إجمالي المستخدمين:** `{stats.get('total_users', 0):,} مشترك`\n"
                     f"🆕 **المستخدمين الجدد (آخر 24 ساعة):** `{stats.get('new_24h', 0):,} مشترك جديد` 📈\n"
                     f"💰 **إجمالي أرصدة المحافظ:** `${stats.get('total_balances', 0.0):.2f}`\n"
-                    f"🔗 **إجمالي الإحالات الكلية:** `{stats.get('total_referrals', 0):,} دعوة`\n\n"
+                    f"🔗 **إجمالي الإحالات الكلية:** `{stats.get('total_referrals', 0):,} دعوة`\n"
+                    f"📢 **قناة الاشتراك الإجباري الحالية:** `{cur_ch}` (`{cur_url or 'غير محدد'}`)\n\n"
                     "👇 **اختر الإجراء المطلـوب من الأزرار أدناه:**"
                 )
-                
+
                 admin_kb = [
+                    [InlineKeyboardButton("📢 إضافة قناة للاشتراك الإجباري", callback_data='admin_set_forced_channel')],
+                    [InlineKeyboardButton("🎁 صنع رابط هدية", callback_data='owner_create_gift_link')],
                     [InlineKeyboardButton("🔍 استعلام عن مستخدم بالآيدي", callback_data='subadmin_user_lookup')],
                     [InlineKeyboardButton("👥 عرض وإدارة المشرفين", callback_data='subadmin_manage_admins_list')],
                     [InlineKeyboardButton("💬 الرد على مستخدم عبر الآيدي", callback_data='admin_reply_user')],
@@ -2152,7 +2244,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     [InlineKeyboardButton("📢 إذاعة عامة للمستخدمين", callback_data='admin_broadcast')],
                     [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data='main_menu')]
                 ]
-                
+
                 await query.edit_message_text(
                     text=panel_text,
                     parse_mode='Markdown',
@@ -2162,6 +2254,37 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 print(f"Error loading admin panel: {e}")
         else:
             await query.answer("⛔ عذراً، ليس لديك صلاحية الوصول لوحة التحكم.", show_alert=True)
+
+    elif data == 'admin_set_forced_channel':
+        if not (is_owner(user_id) or int(user_id) == int(ADMIN_ID) or is_admin_or_sub(user_id, ADMIN_ID)):
+            await query.answer("⛔ هذه الصلاحية للإدارة فقط.", show_alert=True)
+            return
+        admin_state[user_id] = {'action': 'waiting_for_forced_channel_link'}
+        try:
+            await query.edit_message_text(
+                "📢 **إضافة قناة للاشتراك الإجباري:**\n\n"
+                "أرسل الآن **رابط القناة** (مثال: `https://t.me/channel_name` أو `@channel_name`):\n"
+                "⚠️ *تأكد أن البوت مشرف في القناة لكي يعمل زر التحقق من الاشتراك بدقة.*",
+                parse_mode='Markdown',
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة للوحة", callback_data='admin_panel')]])
+            )
+        except Exception:
+            pass
+
+    elif data == 'owner_create_gift_link':
+        if not is_owner(user_id) and int(user_id) != int(ADMIN_ID):
+            await query.answer("⛔ هذه الصلاحية مخصصة للمالك فقط.", show_alert=True)
+            return
+        admin_state[user_id] = {'action': 'waiting_for_gift_link_amount'}
+        try:
+            await query.edit_message_text(
+                "🎁 **صنع رابط هدية جديد:**\n\n"
+                "1️⃣ أرسل الآن **مبلغ الهدية بالدولار ($)** (مثال: `1.50` أو `5`):",
+                parse_mode='Markdown',
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة للوحة", callback_data='admin_panel')]])
+            )
+        except Exception:
+            pass
 
     elif data == 'subadmin_user_lookup':
         if not is_admin_or_sub(user_id, ADMIN_ID) and not is_owner(user_id):
@@ -2181,7 +2304,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin_or_sub(user_id, ADMIN_ID) and not is_owner(user_id):
             return
         subs = get_all_sub_admins()
-        
+
         subs_text = "👥 **قائمة المشرفين المساعدين الحاليين في البوت:**\n━━━━━━━━━━━━━━━━━━━━━━\n"
         if subs:
             for idx, sid in enumerate(subs, 1):
@@ -2189,11 +2312,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             subs_text += "⚠️ لا يوجد مشرفون مساعدون مسجلون حالياً.\n"
 
-        subs_kb = [
-            [InlineKeyboardButton("➕ إضافة مشرف جديد", callback_data='subadmin_add_new')],
-            [InlineKeyboardButton("➖ حذف مشرف حالي", callback_data='subadmin_del_existing')],
-            [InlineKeyboardButton("🔙 عودة للوحة", callback_data='admin_panel')]
-        ]
+        owner_allowed = is_owner(user_id) or int(user_id) == int(ADMIN_ID)
+        subs_kb = []
+        if owner_allowed:
+            subs_kb.append([InlineKeyboardButton("➕ إضافة مشرف جديد", callback_data='subadmin_add_new')])
+            subs_kb.append([InlineKeyboardButton("➖ حذف مشرف حالي", callback_data='subadmin_del_existing')])
+        subs_kb.append([InlineKeyboardButton("🔙 عودة للوحة", callback_data='admin_panel')])
         try:
             await query.edit_message_text(subs_text, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup(subs_kb))
         except Exception:
@@ -2201,13 +2325,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == 'subadmin_add_new':
         if not is_owner(user_id) and int(user_id) != int(ADMIN_ID):
-            await query.answer("⛔ عذراً، هذه الصلاحية مخصصة للمالك الأساسي فقط.", show_alert=True)
+            await query.answer("⛔ عذراً، هذه الصلاحية مخصصة للمالك فقط.", show_alert=True)
             return
         admin_state[user_id] = {'action': 'waiting_for_new_sub_id'}
         try:
             await query.edit_message_text(
-                "➕ **إضافة مشرف مساعد جديد:**\n\n"
-                "أرسل الآن آيدي (ID) المستخدم المراد ترقيته كمشرف:",
+                "➕ **إضافة مشرف مساعد جديد (للمالك فقط):**\n\n"
+                "أرسل الآن **آيدي (ID)** المستخدم المراد إضافته كمشرف:",
                 parse_mode='Markdown',
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='subadmin_manage_admins_list')]])
             )
@@ -2216,13 +2340,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == 'subadmin_del_existing':
         if not is_owner(user_id) and int(user_id) != int(ADMIN_ID):
-            await query.answer("⛔ عذراً، هذه الصلاحية مخصصة للمالك الأساسي فقط.", show_alert=True)
+            await query.answer("⛔ عذراً، هذه الصلاحية مخصصة للمالك فقط.", show_alert=True)
             return
         admin_state[user_id] = {'action': 'waiting_for_del_sub_id'}
         try:
             await query.edit_message_text(
-                "➖ **حذف مشرف مساعد:**\n\n"
-                "أرسل الآن آيدي (ID) المشرف المراد إزالته من القائمة:",
+                "➖ **حذف مشرف مساعد (للمالك فقط):**\n\n"
+                "أرسل الآن **آيدي (ID)** المشرف المراد حذفه من القائمة:",
                 parse_mode='Markdown',
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='subadmin_manage_admins_list')]])
             )
@@ -2232,9 +2356,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == 'owner_publish_to_channel':
         if not is_admin_or_sub(user_id, ADMIN_ID) and not is_owner(user_id):
             return
-        
+
         admin_state[user_id] = {'action': 'waiting_for_owner_channel_post'}
-        
+
         try:
             await query.edit_message_text(
                 "📢 **نشر رسالة لقناة البوت الرسمية:**\n\n"
@@ -2343,20 +2467,20 @@ async def successful_payment_handler(update: Update, context: ContextTypes.DEFAU
 
 async def handle_photo_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    
+
     if user_id in admin_state and admin_state[user_id].get('action') in ['waiting_for_jaib_deposit', 'waiting_for_kreemi_deposit']:
         action_type = admin_state[user_id].get('action')
         admin_state.pop(user_id, None)
-        
+
         is_jaib = (action_type == 'waiting_for_jaib_deposit')
         wallet_name = "محفظة جيب (Jaib)" if is_jaib else "بنك الكريمي (Al-Kuraimi)"
         target_acc = JAIB_ACCOUNT if is_jaib else KREEMI_ACCOUNT
-        
+
         processing_msg = await update.message.reply_text(
             f"⚡ **جاري فحص وتدقيق إيصال {wallet_name} آلياً واستخراج بيانات العملية...**\n⏳ يرجى الانتظار ثوانٍ معدودة...",
             parse_mode='Markdown'
         )
-        
+
         try:
             photo_file = await update.message.photo[-1].get_file()
             photo_bytes = await photo_file.download_as_bytearray()
@@ -2452,65 +2576,105 @@ async def handle_photo_receipt(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def handle_contact_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    contact = update.message.contact
-    
-    if contact:
-        phone_num = str(contact.phone_number).strip().replace("+", "").replace(" ", "").replace("-", "")
-        arab_prefixes = (
-            "967", "966", "20", "971", "965", "974", "968", "973", 
-            "962", "961", "964", "213", "212", "216", "249", "963", 
-            "970", "252", "253", "269", "222", "251"
-        )
-        is_arab = phone_num.startswith(arab_prefixes)
-        
-        if is_arab:
-            verification_cache[user_id] = "passed"
-            u_data = db_get_user(user_id)
-            
-            await process_successful_join_reward(update.effective_user, context, u_data)
-            u_data = db_get_user(user_id)
-
-            success_welcome = (
-                f"🎉 **تم التحقق بنجاح تام! أهلاً بك يا {update.effective_user.first_name} في عالم ديجيتال هب** 🚀✨\n\n"
-                f"👤 **الآيدي:** `{user_id}`\n"
-                f"💙 **رصيدك الحالي:** `${u_data['balance']:.2f}`\n\n"
-                "🌟 تم تفعيل حسابك بنجاح وأصبحت جاهزاً لاستخدام كافة خدمات الأرقام والرشق!"
-            )
-            
-            await update.message.reply_text(
-                success_welcome,
-                parse_mode='Markdown',
-                reply_markup=get_main_keyboard(user_id, lambda uid: is_admin_or_sub(uid, ADMIN_ID) or is_owner(uid))
-            )
-            return
-        else:
-            verification_cache[user_id] = "waiting_contact"
-            error_msg = (
-                f"❌ **عذراً يا {update.effective_user.first_name}! تم رفض رقم الهاتف المُرسل (`+{phone_num}`).**\n\n"
-                "⚠️ **السبب:** هذا الرقم ليس عربياً، والبوت مخصص حصرياً للمستخدمين العرب.\n"
-                "🔄 يرجى مشاركة جهة اتصال صحيحة تحمل رقماً عربياً مطابقاً لحسابك في تليجرام لاجتياز التحقق بنجاح."
-            )
-            await update.message.reply_text(error_msg, parse_mode='Markdown', reply_markup=update.message.reply_markup)
-            return
+    # تم إلغاء خطوة مشاركة جهة الاتصال والاعتماد على مسائل الجمع فقط للتحقق البشري
+    user = update.effective_user
+    verification_cache[user.id] = "passed"
+    u_data = db_get_user(user.id)
+    await process_successful_join_reward(user, context, u_data)
+    await _send_main_welcome_or_arg(update, context, user)
 
 
 async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    
+
     if not await check_user_subscription(user_id, context):
-        await update.message.reply_text(
-            FORCED_SUB_MESSAGE,
-            parse_mode='Markdown', reply_markup=get_forced_subscription_keyboard()
-        )
+        sub_text, sub_kb = build_forced_sub_prompt()
+        await update.message.reply_text(sub_text, reply_markup=sub_kb)
         return
 
     text_content = update.message.text.strip() if update.message.text else ""
 
     if user_id in admin_state:
         st_action = admin_state[user_id].get('action')
-        
-        if st_action == 'waiting_ym_amount_or_preset':
+
+        if st_action == 'waiting_for_forced_channel_link':
+            parsed_chat, parsed_url = parse_channel_link_or_id(text_content)
+            if not parsed_chat or not parsed_url:
+                await update.message.reply_text(
+                    "❌ **رابط أو معرف القناة غير صحيح!**\n"
+                    "أرسل رابط القناة بشكل صحيح مثل: `https://t.me/channel_name` أو `@channel_name`:",
+                    parse_mode='Markdown'
+                )
+                return
+            admin_state.pop(user_id, None)
+            forced_channel_config["chat_id"] = parsed_chat
+            forced_channel_config["url"] = parsed_url
+            await update.message.reply_text(
+                f"✅ **تم حفظ قناة الاشتراك الإجباري بنجاح!**\n\n"
+                f"📢 **القناة:** `{parsed_chat}`\n"
+                f"🔗 **الرابط:** `{parsed_url}`",
+                parse_mode='Markdown',
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 العودة للوحة التحكم", callback_data='admin_panel')]])
+            )
+            return
+
+        elif st_action == 'waiting_for_gift_link_amount':
+            if not (is_owner(user_id) or int(user_id) == int(ADMIN_ID)):
+                admin_state.pop(user_id, None)
+                return
+            try:
+                gift_amt = round(float(text_content), 2)
+            except ValueError:
+                await update.message.reply_text("⚠️ يرجى إرسال رقم صحيح لمبلغ الهدية بالدولار (مثال: `2.50`):", parse_mode='Markdown')
+                return
+            if gift_amt <= 0:
+                await update.message.reply_text("⚠️ يجب أن يكون مبلغ الهدية أكبر من الصفر.")
+                return
+            admin_state[user_id] = {
+                'action': 'waiting_for_gift_link_max_users',
+                'gift_amount': gift_amt
+            }
+            await update.message.reply_text(
+                f"💵 مبلغ الهدية المحدد: `${gift_amt:.2f}`\n\n"
+                "2️⃣ أرسل الآن **عدد الأشخاص** الذين يمكنهم الحصول على هذه الهدية (رقم صحيح، مثال: `10`):",
+                parse_mode='Markdown'
+            )
+            return
+
+        elif st_action == 'waiting_for_gift_link_max_users':
+            if not (is_owner(user_id) or int(user_id) == int(ADMIN_ID)):
+                admin_state.pop(user_id, None)
+                return
+            if not text_content.isdigit() or int(text_content) <= 0:
+                await update.message.reply_text("⚠️ يرجى إرسال عدد صحيح أكبر من الصفر لعدد المستفيدين (مثال: `10`):")
+                return
+            max_users = int(text_content)
+            gift_amt = float(admin_state[user_id].get('gift_amount', 0.0))
+            admin_state.pop(user_id, None)
+
+            gift_code = "".join(random.choices(string.ascii_uppercase + string.digits, k=10))
+            gift_links_store[gift_code] = {
+                "amount": gift_amt,
+                "max_users": max_users,
+                "claimed_by": set(),
+                "created_by": user_id
+            }
+
+            bot_username = context.bot.username
+            gift_url = f"https://t.me/{bot_username}?start=gift_{gift_code}"
+
+            await update.message.reply_text(
+                "🎁 **تم إنشاء رابط الهدية بنجاح!** 🎉\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"💵 **قيمة الهدية لكل مستفيد:** `${gift_amt:.2f}`\n"
+                f"👥 **الحد الأقصى للمستفيدين:** `{max_users}`\n"
+                f"🔗 **رابط الهدية:**\n`{gift_url}`",
+                parse_mode='Markdown',
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 العودة للوحة التحكم", callback_data='admin_panel')]])
+            )
+            return
+
+        elif st_action == 'waiting_ym_amount_or_preset':
             if not text_content.isdigit() or not (100 <= float(text_content) <= 9999999):
                 await update.message.reply_text(
                     "❌ **عذراً، المبلغ المدخل غير صحيح!**\n"
@@ -2518,14 +2682,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     "✏️ يرجى إرسال المبلغ الصافي المطلوب بالريال:"
                 )
                 return
-            
+
             amount_yer = float(text_content)
             st = admin_state[user_id]
             service_id = int(st.get('service_id') or 889)
             s_meta = get_yemen_service_meta(service_id)
             service_name = st.get('service_name') or s_meta.get('name', 'يمن موبايل | رصيد مفتوح')
             rate = float(st.get('rate') or s_meta.get('rate_per_1k', 1.87))
-            
+
             cost_usd = round((rate * amount_yer) / 1000.0, 4)
 
             admin_state[user_id] = {
@@ -2558,7 +2722,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     "📱 يرجى إرسال الرقم الصحيح مجدداً:"
                 )
                 return
-            
+
             phone = clean_digits
             st = admin_state[user_id]
             service_id = int(st.get('service_id') or 889)
@@ -2568,7 +2732,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             amount_yer = float(st.get('amount_yer', 1.0))
             cost = float(st.get('cost') or s_meta.get('fixed_price') or 1.0)
             qty_to_send = 1 if mode == 'package' else int(st.get('quantity_to_send') or amount_yer)
-            
+
             admin_state.pop(user_id, None)
 
             user_order_data[user_id] = {
@@ -2723,7 +2887,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         bot_username = context.bot.username
         start_url = f"https://t.me/{bot_username}?start=channel_post"
         channel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🤖 الدخول للبوت 🚀", url=start_url)]])
-        
+
         try:
             await update.message.copy(chat_id=CHANNEL_USERNAME, reply_markup=channel_kb)
             await update.message.reply_text("✅ **تم نشر الرسالة بنجاح إلى قناة البوت مع زر الدخول!** 🚀", parse_mode='Markdown')
@@ -2777,17 +2941,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     if v_status == "waiting_math":
         correct_ans = verification_cache.get(f"{user_id}_ans")
         if text_content.isdigit() and int(text_content) == correct_ans:
-            verification_cache[user_id] = "waiting_contact"
-            contact_button = KeyboardButton("📱 مشاركة جهة الاتصال للتحقق", request_contact=True)
-            contact_kb = ReplyKeyboardMarkup([[contact_button]], resize_keyboard=True, one_time_keyboard=True)
-            
-            await update.message.reply_text(
-                "✅ **إجابة صحيحة يا بطل!** 🧠\n\n"
-                "🛡️ **الخطوة الأخيرة للتحقق الأمني (2/2):**\n"
-                "يرجى الضغط على الزر أدناه لمشاركة جهة الاتصال الخاصة بك للتحقق من أنك مستخدم عربي حقيقي وليست أداة وهمية:",
-                parse_mode='Markdown',
-                reply_markup=contact_kb
-            )
+            verification_cache[user_id] = "passed"
+            u_data = db_get_user(user.id)
+            await process_successful_join_reward(update.effective_user, context, u_data)
+            pending_gift = context.user_data.pop("pending_gift_code", None)
+            if pending_gift:
+                await _handle_gift_link_claim(update, context, pending_gift)
+                return
+            await _send_main_welcome_or_arg(update, context, update.effective_user)
         else:
             await update.message.reply_text("❌ الإجابة خاطئة! حاول مجدداً، كم ناتج الجمع في المسألة الرياضية السابقة؟")
         return
@@ -2835,6 +2996,10 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         elif st == 'waiting_for_new_sub_id':
+            if not is_owner(user_id) and int(user_id) != int(ADMIN_ID):
+                admin_state.pop(user_id, None)
+                await update.message.reply_text("⛔ هذه الصلاحية مخصصة للمالك فقط.")
+                return
             if not text_content.isdigit():
                 await update.message.reply_text("⚠️ يرجى إرسال آيدي صحيح مكون من أرقام:")
                 return
@@ -2846,12 +3011,16 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     await update.message.reply_text("⚠️ هذا المستخدم مشرف مساعد بالفعل في القائمة.")
                     return
                 supabase.table("sub_admins").insert({"user_id": new_sub_id}).execute()
-                await update.message.reply_text(f"✅ تم بنجاح ترقية المستخدم `{new_sub_id}` كمشرف مساعد جديد في البوت!", parse_mode='Markdown')
+                await update.message.reply_text(f"✅ تم بنجاح إضافة المستخدم `{new_sub_id}` كمشرف مساعد جديد!", parse_mode='Markdown')
             except Exception as e:
                 await update.message.reply_text(f"❌ خطأ أثناء الإضافة: `{e}`")
             return
 
         elif st == 'waiting_for_del_sub_id':
+            if not is_owner(user_id) and int(user_id) != int(ADMIN_ID):
+                admin_state.pop(user_id, None)
+                await update.message.reply_text("⛔ هذه الصلاحية مخصصة للمالك فقط.")
+                return
             if not text_content.isdigit():
                 await update.message.reply_text("⚠️ يرجى إرسال آيدي صحيح مكون من أرقام:")
                 return
@@ -2859,7 +3028,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             admin_state.pop(user_id, None)
             try:
                 supabase.table("sub_admins").delete().eq("user_id", del_sub_id).execute()
-                await update.message.reply_text(f"🗑️ تمت إزالة المشرف `{del_sub_id}` من قائمة المساعدين بنجاح.", parse_mode='Markdown')
+                await update.message.reply_text(f"🗑️ تم حذف المشرف `{del_sub_id}` من قائمة المساعدين بنجاح.", parse_mode='Markdown')
             except Exception as e:
                 await update.message.reply_text(f"❌ خطأ أثناء الحذف: `{e}`")
             return
@@ -3000,7 +3169,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         if not text_content.isdigit():
             await update.message.reply_text("⚠️ يرجى إرسال أرقام صحيحة للكمية فقط:")
             return
-        
+
         count = int(text_content)
         st_info = admin_state[user_id].get('service_info')
         link = admin_state[user_id].get('link')
